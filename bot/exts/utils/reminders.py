@@ -25,7 +25,8 @@ from bot.constants import (
     Roles,
     STAFF_AND_COMMUNITY_ROLES,
 )
-from bot.converters import Duration, UnambiguousUser
+from bot.converters import Expiry, UnambiguousUser
+from bot.decorators import ensure_future_timestamp
 from bot.errors import LockedResourceError
 from bot.log import get_logger
 from bot.pagination import LinePaginator
@@ -85,7 +86,7 @@ class ModifyReminderConfirmationView(discord.ui.View):
 class OptInReminderMentionView(discord.ui.View):
     """A button to opt-in to get notified of someone else's reminder."""
 
-    def __init__(self, cog: Reminders, reminder: dict, expiration: Duration):
+    def __init__(self, cog: Reminders, reminder: dict, expiration: Expiry):
         super().__init__()
 
         self.cog = cog
@@ -218,7 +219,7 @@ class RemindMeModal(discord.ui.Modal, title="Remind me"):
 
     duration = discord.ui.TextInput(
         label="When should the reminder arrive?",
-        placeholder="e.g. 3d1M for 3 days and 1 minute",
+        placeholder="e.g. 3d1M, or an ISO 8601 timestamp such as 2030-01-01T08:00",
         max_length=50,
     )
 
@@ -235,9 +236,13 @@ class RemindMeModal(discord.ui.Modal, title="Remind me"):
         ctx.interaction = interaction
 
         try:
-            expiration = await Duration().convert(ctx, self.duration.value)
-        except commands.BadArgument as e:
+            expiration = await Expiry().convert(ctx, self.duration.value)
+        except commands.UserInputError as e:
             await interaction.response.send_message(f":x: {e}", ephemeral=True)
+            return
+
+        if expiration <= datetime.now(UTC):
+            await interaction.response.send_message(":x: Provided timestamp is in the past.", ephemeral=True)
             return
 
         await ctx.defer()
@@ -477,21 +482,22 @@ class Reminders(Cog):
     )
     @app_commands.describe(
         mentions="Members or roles to also remind, separated by spaces",
-        expiration="When the reminder should arrive, e.g. 3d1M",
+        expiration="When the reminder should arrive, e.g. 3d1M, or an ISO 8601 timestamp",
         content="What to remind you about",
     )
+    @ensure_future_timestamp(timestamp_arg="expiration")
     async def remind_group(
         self,
         ctx: Context,
         mentions: Greedy[ReminderMention] = None,
-        expiration: Duration = None,
+        expiration: Expiry = None,
         *,
         content: str | None = None,
     ) -> None:
         """
         Commands for managing your reminders.
 
-        The `expiration` duration of `/remind create` supports the following symbols for each unit of time:
+        The `expiration` of `/remind create` supports the following symbols for each unit of time:
         - years: `Y`, `y`, `year`, `years`
         - months: `m`, `month`, `months`
         - weeks: `w`, `W`, `week`, `weeks`
@@ -502,6 +508,10 @@ class Reminders(Cog):
 
         For example, to set a reminder that expires in 3 days and 1 minute,
         you can do `/remind create 3d1M Do something`.
+
+        Alternatively, an ISO 8601 timestamp can be provided, such as `2030-01-01T08:00`.
+        If no timezone is specified, the timestamp is assumed to be in UTC.
+        Quote timestamps that contain spaces when using the prefix command.
         """
         if expiration is None:
             # The parameter has a default so that the slash command can accept optional mentions before it.
@@ -513,13 +523,14 @@ class Reminders(Cog):
     # The slash command for this is the fallback (`/remind create`) of the group above. The fallback can't share
     # this command's name, as discord.py removes the fallback when re-adding this command to the group.
     @remind_group.command(name="new", aliases=("add", "create"), with_app_command=False)
+    @ensure_future_timestamp(timestamp_arg="expiration")
     async def new_reminder(
-        self, ctx: Context, mentions: Greedy[ReminderMention], expiration: Duration, *, content: str | None = None
+        self, ctx: Context, mentions: Greedy[ReminderMention], expiration: Expiry, *, content: str | None = None
     ) -> None:
         """
         Set yourself a simple reminder.
 
-        The `expiration` duration supports the following symbols for each unit of time:
+        The `expiration` supports the following symbols for each unit of time:
         - years: `Y`, `y`, `year`, `years`
         - months: `m`, `month`, `months`
         - weeks: `w`, `W`, `week`, `weeks`
@@ -530,6 +541,10 @@ class Reminders(Cog):
 
         For example, to set a reminder that expires in 3 days and 1 minute,
         you can do `/remind create 3d1M Do something`.
+
+        Alternatively, an ISO 8601 timestamp can be provided, such as `2030-01-01T08:00`.
+        If no timezone is specified, the timestamp is assumed to be in UTC.
+        Quote timestamps that contain spaces when using the prefix command.
         """
         await self.create_reminder(ctx, mentions, expiration, content)
 
@@ -688,11 +703,12 @@ class Reminders(Cog):
         await ctx.send_help(ctx.command)
 
     @edit_reminder_group.command(name="duration", aliases=("time",), with_app_command=False)
-    async def edit_reminder_duration(self, ctx: Context, reminder_id: int, expiration: Duration) -> None:
+    @ensure_future_timestamp(timestamp_arg="expiration")
+    async def edit_reminder_duration(self, ctx: Context, reminder_id: int, expiration: Expiry) -> None:
         """
         Edit one of your reminder's expiration.
 
-        The `expiration` duration supports the following symbols for each unit of time:
+        The `expiration` supports the following symbols for each unit of time:
         - years: `Y`, `y`, `year`, `years`
         - months: `m`, `month`, `months`
         - weeks: `w`, `W`, `week`, `weeks`
@@ -702,6 +718,10 @@ class Reminders(Cog):
         - seconds: `S`, `s`, `second`, `seconds`
 
         For example, to edit a reminder to expire in 3 days and 1 minute, you can do `/remind edit-duration 1234 3d1M`.
+
+        Alternatively, an ISO 8601 timestamp can be provided, such as `2030-01-01T08:00`.
+        If no timezone is specified, the timestamp is assumed to be in UTC.
+        Quote timestamps that contain spaces when using the prefix command.
         """
         formatted_time = time.discord_timestamp(expiration, time.TimestampFormats.DAY_TIME)
         message = f"It will arrive on {formatted_time}."
@@ -737,9 +757,10 @@ class Reminders(Cog):
     @remind_group.command(name="edit-duration")
     @app_commands.describe(
         reminder_id="The ID of the reminder to edit",
-        expiration="When the reminder should arrive, e.g. 3d1M",
+        expiration="When the reminder should arrive, e.g. 3d1M, or an ISO 8601 timestamp",
     )
-    async def edit_reminder_duration_slash(self, ctx: Context, reminder_id: int, expiration: Duration) -> None:
+    @ensure_future_timestamp(timestamp_arg="expiration")
+    async def edit_reminder_duration_slash(self, ctx: Context, reminder_id: int, expiration: Expiry) -> None:
         """Edit one of your reminder's expiration."""
         await ctx.defer()
         await self.edit_reminder_duration(ctx, reminder_id, expiration)
